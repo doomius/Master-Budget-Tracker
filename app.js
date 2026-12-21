@@ -2753,7 +2753,9 @@ function migrateDatabase() {
     if (!['month', 'year'].includes(state.savingsListScope)) { state.savingsListScope = 'month'; migrated = true; }
     if (state.savingsMetricsCollapsed === undefined) { state.savingsMetricsCollapsed = false; migrated = true; }
     if (state.savingsYearSummaryCollapsed === undefined) { state.savingsYearSummaryCollapsed = false; migrated = true; }
-    if (!['household', 'asia', 'emergency', 'travel'].includes(state.savingsPoolView)) { state.savingsPoolView = 'household'; migrated = true; }
+    if (!Array.isArray(state.customSavingsAccounts)) { state.customSavingsAccounts = []; migrated = true; }
+    registerCustomSavingsAccounts();
+    if (!['household', 'asia', 'emergency', 'travel'].includes(state.savingsPoolView) && !state.customSavingsAccounts.some(a => a.id === state.savingsPoolView)) { state.savingsPoolView = 'household'; migrated = true; }
     if (!Number.isFinite(Number(state.asiaSavingsStartingBalance))) { state.asiaSavingsStartingBalance = 0; migrated = true; }
     if (!Array.isArray(state.asiaSavingsTransactions)) { state.asiaSavingsTransactions = []; migrated = true; }
     if (state.asiaSavingsLoginUrl === undefined) { state.asiaSavingsLoginUrl = ''; migrated = true; }
@@ -7683,8 +7685,42 @@ function setupEventListeners() {
         removeId: 'btn-savings-settings-icon-remove', previewId: 'savings-settings-icon-preview',
         currentValue: state.savingsIcon, defaultEmoji: '💰', label: 'Savings'
     });
+    const setSavingsDialogMode = (mode, pool) => {
+        const dialog = document.getElementById('savings-balance-dialog');
+        if (dialog) dialog.dataset.mode = mode;
+        const isCustom = mode === 'new' || (pool && isCustomSavingsPool(pool.id));
+        document.getElementById('savings-custom-fields')?.classList.toggle('hidden', !isCustom);
+        document.getElementById('btn-delete-savings-account')?.classList.toggle('hidden', mode !== 'edit' || !isCustom);
+        const nameEl = document.getElementById('savings-custom-name');
+        const ownerEl = document.getElementById('savings-custom-owner');
+        if (nameEl) { nameEl.value = mode === 'edit' && isCustom ? pool.fullLabel : ''; nameEl.required = !!isCustom; }
+        if (ownerEl) ownerEl.value = mode === 'edit' && isCustom ? (SAVINGS_TRACKER_REGISTRY[pool.id]?.owner || 'joint') : 'joint';
+    };
+    document.getElementById('btn-add-savings-account')?.addEventListener('click', () => {
+        setSavingsDialogMode('new');
+        const dialogTitleEl = document.getElementById('savings-balance-dialog-title');
+        if (dialogTitleEl) dialogTitleEl.textContent = 'Add Savings Account';
+        document.getElementById('savings-current-amount').value = '0.00';
+        document.getElementById('savings-settings-login-url').value = '';
+        savingsIconEditor.set('');
+        document.getElementById('savings-balance-dialog')?.showModal();
+    });
+    document.getElementById('btn-delete-savings-account')?.addEventListener('click', () => {
+        const pool = getActiveSavingsPool();
+        if (!isCustomSavingsPool(pool.id)) return;
+        const count = (pool.transactions || []).length;
+        if (!confirm(`Delete "${pool.fullLabel}"?${count ? ` Its ${count} entr${count === 1 ? 'y' : 'ies'} and the matching checking transfers will be removed too.` : ''} This can't be undone (other than restoring a backup).`)) return;
+        const name = pool.fullLabel;
+        const problem = deleteCustomSavingsAccount(pool.id);
+        if (problem) { alert(problem); return; }
+        saveDatabase();
+        document.getElementById('savings-balance-dialog')?.close();
+        renderApp();
+        logSuccess(`Deleted savings account "${name}".`);
+    });
     document.getElementById('btn-open-savings-account-settings')?.addEventListener('click', () => {
         const pool = getActiveSavingsPool();
+        setSavingsDialogMode('edit', pool);
         const dialogTitleEl = document.getElementById('savings-balance-dialog-title');
         if (dialogTitleEl) dialogTitleEl.textContent = `${pool.fullLabel} Account Settings`;
         // Icon/Login URL have full parity across all four pools (Jason's/Joint's/Asia's own Checking
@@ -7703,6 +7739,15 @@ function setupEventListeners() {
         event.preventDefault();
         const amount = Number(document.getElementById('savings-current-amount').value);
         if (!Number.isFinite(amount)) return;
+        const dialogMode = document.getElementById('savings-balance-dialog')?.dataset.mode || 'edit';
+        const customName = (document.getElementById('savings-custom-name')?.value || '').trim();
+        const customOwner = document.getElementById('savings-custom-owner')?.value || 'joint';
+        if (dialogMode === 'new') {
+            if (!customName) return;
+            state.savingsPoolView = createCustomSavingsAccount(customName, customOwner);
+        } else if (isCustomSavingsPool(state.savingsPoolView) && customName) {
+            updateCustomSavingsAccount(state.savingsPoolView, { name: customName, owner: customOwner });
+        }
         const pool = getActiveSavingsPool();
         state[pool.startingBalanceKey] = amount;
         // savingsCurrentAmount is a legacy duplicate only the household pool ever had (see
@@ -12502,6 +12547,8 @@ function populateCheckingAutocomplete() {
 const RENDER_RAF_FALLBACK_MS = 250;
 
 function renderApp() {
+    registerCustomSavingsAccounts();
+    enforceViewerProfile();
     const overlay = document.getElementById('app-busy-overlay');
     if (overlay) overlay.classList.remove('hidden');
 
@@ -13187,6 +13234,7 @@ function updateHeaderPeriodNavAndToday(activeTab, isCC, isLoans) {
 }
 
 function renderAppImmediate() {
+    enforceViewerProfile();
     queueMicrotask(syncLocationHashToView);
     // Idempotent — safe to call on every render. Keeps the CSS-facing `.is-mobile-screen` body class
     // in sync with isMobileViewport()'s own (now screen-based, not zoom-based) determination — every
@@ -14198,6 +14246,289 @@ const SAVINGS_POOL_FUNCTIONS = {
         defaultSource: 'joint', ledgerName: 'the Joint ledger'
     }
 };
+
+// ---- User-added savings accounts (2026-12-21) ----
+// state.customSavingsAccounts = [{ id, name, owner: 'jason'|'asia'|'joint', createdAt }]. Each one is
+// registered into SAVINGS_TRACKER_REGISTRY / SAVINGS_POOL_FUNCTIONS exactly like the four built-in
+// pools, so the Savings tab, transfers, Savings Transfer goals and card payments from savings all
+// work unchanged. Its data lives in flat top-level state keys (customSavings_<id>_*) because every
+// pool-aware function reads state[def.txStateKey] / state[def.startingBalanceKey].
+// Transfers link to the owner's checking (Jason's / Asia's) or Joint Checking; a Joint-owned account
+// links to Joint Checking only.
+const CUSTOM_SAVINGS_OWNER_LABELS = { jason: 'Jason', asia: 'Asia', joint: 'Joint' };
+function getCustomSavingsStateKeys(id) {
+    return {
+        tx: `customSavings_${id}_transactions`,
+        start: `customSavings_${id}_startingBalance`,
+        url: `customSavings_${id}_loginUrl`,
+        icon: `customSavings_${id}_icon`
+    };
+}
+function isCustomSavingsPool(poolId) {
+    return !!SAVINGS_TRACKER_REGISTRY[poolId]?.custom;
+}
+
+function makeCustomSavingsPoolFunctions(poolId) {
+    const def = () => SAVINGS_TRACKER_REGISTRY[poolId];
+    const list = () => (state[def().txStateKey] = Array.isArray(state[def().txStateKey]) ? state[def().txStateKey] : []);
+    const newId = prefix => prefix + Math.random().toString(36).substr(2, 9);
+    const normalizeSource = source => {
+        const d = def();
+        if (d.checkingSources.includes(source) || d.trackerPartners.includes(source)) return source;
+        return d.checkingSources[0];
+    };
+    const findMirror = transferId => {
+        let match = null;
+        [['personal', state.personalCalendar], ['asia', state.asiaCalendar]].some(([source, calendar]) =>
+            Object.entries(calendar || {}).some(([key, items]) => {
+                const tx = (items || []).find(item => item.transferId === transferId && item.savingsTransfer);
+                if (!tx) return false;
+                match = { source, key, list: items, tx };
+                return true;
+            })
+        );
+        if (match) return match;
+        const jointIndex = (state.jointRegister || []).findIndex(item => item.transferId === transferId && item.savingsTransfer);
+        if (jointIndex > -1) return { source: 'joint', key: null, list: state.jointRegister, tx: state.jointRegister[jointIndex] };
+        return findSavingsMirrorInOtherTrackers(transferId, poolId);
+    };
+    const syncMirror = (tx, createIfMissing = false) => {
+        if (!tx?.transferId) return;
+        const existing = findMirror(tx.transferId);
+        if ((tx.kind || 'transfer') === 'interest') {
+            if (existing) existing.list.splice(existing.list.indexOf(existing.tx), 1);
+            return;
+        }
+        if (!existing && (tx.personalMirrorDetached || !createIfMissing)) return;
+        const target = tx.transferSource === 'joint' ? 'joint' : tx.transferSource === 'asia' ? 'asia' : 'personal';
+        const mirrorAmount = -Number(tx.amount || 0);
+        if (existing && existing.source !== target) existing.list.splice(existing.list.indexOf(existing.tx), 1);
+        const stillExisting = existing && existing.source === target ? existing : null;
+        if (target === 'joint') {
+            const mirror = stillExisting?.tx || { id: newId('j-'), transferId: tx.transferId, savingsTransfer: true };
+            mirror.date = tx.date;
+            mirror.description = tx.description;
+            mirror.name = tx.description;
+            mirror.amount = mirrorAmount;
+            mirror.type = mirrorAmount < 0 ? 'expense' : 'income';
+            mirror.savingsTransfer = true;
+            if (!stillExisting) state.jointRegister.push(mirror);
+            return;
+        }
+        const calendarKey = target === 'asia' ? 'asiaCalendar' : 'personalCalendar';
+        const dateObj = new Date(tx.date + 'T00:00:00');
+        const month = MONTH_ORDER[dateObj.getMonth()];
+        const targetKey = `${dateObj.getFullYear()}-${month}`;
+        ensureYearMonthInitialized(dateObj.getFullYear(), month);
+        if (!state[calendarKey]) state[calendarKey] = {};
+        if (!state[calendarKey][targetKey]) state[calendarKey][targetKey] = [];
+        const mirror = stillExisting?.tx || { id: newId(target === 'asia' ? 'a-' : 'p-'), transferId: tx.transferId, savingsTransfer: true };
+        mirror.date = tx.date;
+        mirror.description = tx.description;
+        mirror.amount = mirrorAmount;
+        mirror.savingsTransfer = true;
+        if (stillExisting && stillExisting.key !== targetKey) stillExisting.list.splice(stillExisting.list.indexOf(stillExisting.tx), 1);
+        if (!stillExisting || stillExisting.key !== targetKey) state[calendarKey][targetKey].push(mirror);
+    };
+    const startingBalance = () => Number(state[def().startingBalanceKey]) || 0;
+    const fns = {
+        transactionsForPeriod: (year, month, scope = 'month') => {
+            const { start, end } = getSavingsPeriodBounds(year, month, scope);
+            return list().filter(tx => tx.date >= start && tx.date <= end)
+                .sort((a, b) => a.date.localeCompare(b.date) || String(a.id).localeCompare(String(b.id)));
+        },
+        startingBalance,
+        balanceAtDate: (date, inclusive = true) => list()
+            .filter(tx => inclusive ? tx.date <= date : tx.date < date)
+            .reduce((balance, tx) => balance + Number(tx.amount || 0), startingBalance()),
+        addTransfer: (date, description, savingsAmount, source) => {
+            const amount = Number(savingsAmount);
+            if (!date || !description || !Number.isFinite(amount) || amount === 0) return false;
+            const tx = {
+                id: newId('s-'), date, description, amount, kind: 'transfer',
+                transferId: def().transferIdPrefix + Math.random().toString(36).substr(2, 9),
+                savingsTransfer: true, transferSource: normalizeSource(source),
+                personalMirrorDetached: false, createdAt: Date.now()
+            };
+            list().push(tx);
+            syncMirror(tx, true);
+            return true;
+        },
+        addInterest: (date, description, amount) => {
+            const value = Number(amount);
+            if (!date || !description || !Number.isFinite(value) || value === 0) return false;
+            list().push({ id: newId('s-'), date, description, amount: value, kind: 'interest', savingsTransfer: false, createdAt: Date.now() });
+            return true;
+        },
+        addPlaceholder: (date, description, amount) => {
+            const value = -Math.abs(Number(amount));
+            if (!date || !description || !Number.isFinite(value) || value === 0) return false;
+            list().push({ id: newId('s-'), date, description, amount: value, kind: 'placeholder', savingsTransfer: false, createdAt: Date.now() });
+            return true;
+        },
+        deleteTx: id => {
+            const items = list();
+            const index = items.findIndex(tx => tx.id === id);
+            if (index < 0) return null;
+            const removed = items.splice(index, 1)[0];
+            if (removed.transferId) {
+                const mirror = findMirror(removed.transferId);
+                if (mirror) mirror.list.splice(mirror.list.indexOf(mirror.tx), 1);
+            }
+            removeSavingsWithdrawalTransactionAndDefinition(removed);
+            return removed;
+        },
+        moveTx: (id, targetDate) => {
+            const tx = list().find(item => item.id === id);
+            if (!tx || tx.date === targetDate) return;
+            tx.date = targetDate;
+            syncMirror(tx, false);
+            saveDatabase();
+            renderApp();
+            logSuccess(`Moved savings entry to ${targetDate}: ${tx.description}`);
+        },
+        findMirror,
+        syncMirror,
+        defaultSource: 'joint',
+        ledgerName: 'the Joint ledger'
+    };
+    return fns;
+}
+
+let _customSavingsControlsSignature = null;
+// (Re)builds the registry entries for every user-added account. Idempotent and cheap — runs from
+// migrateDatabase() and at the top of every renderApp(), so a pull / tab handoff / import that
+// replaces `state` always has its accounts registered before anything reads the registry.
+function registerCustomSavingsAccounts() {
+    if (!Array.isArray(state.customSavingsAccounts)) state.customSavingsAccounts = [];
+    const accounts = state.customSavingsAccounts.filter(a => a && a.id);
+    Object.keys(SAVINGS_TRACKER_REGISTRY).forEach(id => {
+        if (SAVINGS_TRACKER_REGISTRY[id].custom && !accounts.some(a => a.id === id)) {
+            delete SAVINGS_TRACKER_REGISTRY[id];
+            delete SAVINGS_POOL_FUNCTIONS[id];
+        }
+    });
+    accounts.forEach(acct => {
+        const owner = CUSTOM_SAVINGS_OWNER_LABELS[acct.owner] ? acct.owner : 'joint';
+        const keys = getCustomSavingsStateKeys(acct.id);
+        const def = SAVINGS_TRACKER_REGISTRY[acct.id]?.custom ? SAVINGS_TRACKER_REGISTRY[acct.id] : {};
+        Object.assign(def, {
+            id: acct.id, custom: true, owner,
+            label: acct.name || 'Savings', fullLabel: acct.name || 'Savings',
+            transferIdPrefix: `custsav-${acct.id}-xfer-`,
+            txStateKey: keys.tx, startingBalanceKey: keys.start, loginUrlKey: keys.url, iconKey: keys.icon,
+            checkingSources: owner === 'joint' ? ['joint'] : [owner, 'joint'],
+            trackerPartners: []
+        });
+        SAVINGS_TRACKER_REGISTRY[acct.id] = def;
+        if (!SAVINGS_POOL_FUNCTIONS[acct.id]) SAVINGS_POOL_FUNCTIONS[acct.id] = makeCustomSavingsPoolFunctions(acct.id);
+        SAVINGS_POOL_FUNCTIONS[acct.id].defaultSource = owner;
+        SAVINGS_POOL_FUNCTIONS[acct.id].ledgerName = owner === 'joint' ? 'the Joint ledger' : owner === 'asia' ? "Asia's checking ledger" : 'the Personal ledger';
+        if (!Array.isArray(state[keys.tx])) state[keys.tx] = [];
+    });
+    renderCustomSavingsAccountControls();
+}
+
+// Adds a button per user-added account to the Savings toggle and the sidebar's Savings group, and an
+// option to the Savings Transfers card's account picker. Only touches the DOM when the account list
+// actually changed.
+function renderCustomSavingsAccountControls() {
+    const accounts = (state.customSavingsAccounts || []).filter(a => a && a.id);
+    const signature = JSON.stringify(accounts.map(a => [a.id, a.name, a.owner]));
+    if (signature === _customSavingsControlsSignature) return;
+    if (typeof document === 'undefined' || !document.getElementById('savings-pool-toggle')) return;
+    _customSavingsControlsSignature = signature;
+    const selectPool = poolId => {
+        state.savingsPoolView = SAVINGS_TRACKER_REGISTRY[poolId] ? poolId : 'household';
+        saveDatabase(true);
+        renderApp();
+        if (state.savingsViewMode === 'list') scrollListTodayMarkerIntoView('savings-today-marker');
+    };
+    const toggle = document.getElementById('savings-pool-toggle');
+    toggle.querySelectorAll('[data-custom-pool]').forEach(el => el.remove());
+    const navGroup = document.getElementById('nav-sub-savings');
+    navGroup?.querySelectorAll('[data-custom-pool]').forEach(el => el.remove());
+    const goalSelect = document.getElementById('savings-transfer-setting-account');
+    goalSelect?.querySelectorAll('option[data-custom-pool]').forEach(el => el.remove());
+    accounts.forEach(acct => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'segment-btn';
+        btn.dataset.savingsPool = acct.id;
+        btn.dataset.customPool = '1';
+        btn.textContent = acct.name;
+        btn.addEventListener('click', () => selectPool(acct.id));
+        toggle.appendChild(btn);
+        if (navGroup) {
+            const navBtn = document.createElement('button');
+            navBtn.type = 'button';
+            navBtn.className = 'nav-sub-btn';
+            navBtn.dataset.navSavingsPool = acct.id;
+            navBtn.dataset.customPool = '1';
+            navBtn.textContent = acct.name;
+            navBtn.addEventListener('click', () => {
+                if ((document.body.dataset.activeTab || 'dashboard') !== 'savings') switchToTab('savings');
+                selectPool(acct.id);
+                closeMobileSidebar();
+            });
+            navGroup.appendChild(navBtn);
+        }
+        if (goalSelect) {
+            const opt = document.createElement('option');
+            opt.value = acct.id;
+            opt.dataset.customPool = '1';
+            opt.textContent = acct.name;
+            goalSelect.appendChild(opt);
+        }
+    });
+}
+
+// Name/owner edits for a user-added account. Changing the owner re-points every transfer that was
+// linked to the old owner's checking to the new owner's (Joint-linked transfers stay on Joint).
+function updateCustomSavingsAccount(id, { name, owner }) {
+    const acct = (state.customSavingsAccounts || []).find(a => a.id === id);
+    if (!acct) return;
+    const oldOwner = acct.owner;
+    if (name) acct.name = name;
+    if (owner && CUSTOM_SAVINGS_OWNER_LABELS[owner]) acct.owner = owner;
+    registerCustomSavingsAccounts();
+    if (owner && owner !== oldOwner) {
+        const fns = SAVINGS_POOL_FUNCTIONS[id];
+        const def = SAVINGS_TRACKER_REGISTRY[id];
+        (state[def.txStateKey] || []).forEach(tx => {
+            if ((tx.kind || 'transfer') === 'interest' || !tx.transferId) return;
+            if (tx.transferSource === 'joint' || def.trackerPartners.includes(tx.transferSource)) return;
+            tx.transferSource = def.checkingSources[0];
+            fns.syncMirror(tx, true);
+        });
+    }
+}
+
+// Returns a reason string when the account can't be deleted yet, otherwise deletes it (its entries,
+// their checking-side mirrors, and its state keys).
+function deleteCustomSavingsAccount(id) {
+    const acct = (state.customSavingsAccounts || []).find(a => a.id === id);
+    if (!acct) return 'Account not found.';
+    const goal = (state.savingsTransferSettings || []).find(setting => setting.savingsAccount === id);
+    if (goal) return `"${goal.name || 'A Savings Transfer'}" in Bills & Expenses still sends money to this account — delete or re-point it first.`;
+    const fns = SAVINGS_POOL_FUNCTIONS[id];
+    const keys = getCustomSavingsStateKeys(id);
+    [...(state[keys.tx] || [])].forEach(tx => fns?.deleteTx(tx.id));
+    Object.values(keys).forEach(key => { delete state[key]; });
+    state.customSavingsAccounts = state.customSavingsAccounts.filter(a => a.id !== id);
+    if (state.savingsPoolView === id) state.savingsPoolView = 'household';
+    registerCustomSavingsAccounts();
+    invalidateContinuousBalanceCaches();
+    return '';
+}
+
+function createCustomSavingsAccount(name, owner) {
+    if (!Array.isArray(state.customSavingsAccounts)) state.customSavingsAccounts = [];
+    const id = 'cs' + Math.random().toString(36).substr(2, 8);
+    state.customSavingsAccounts.push({ id, name, owner: CUSTOM_SAVINGS_OWNER_LABELS[owner] ? owner : 'joint', createdAt: Date.now() });
+    registerCustomSavingsAccounts();
+    return id;
+}
 
 // Goal-driven monthly contribution math for "Savings Transfers" cards (Bills & Expenses) — goalAmount
 // spread evenly across every month from the start date's month through the target month inclusive.
@@ -18822,6 +19153,7 @@ function getTransactionTransferPerson(tx) {
         const tracker = resolveSavingsTrackerFromTransferId(tx.transferId);
         if (tracker?.id === 'asia') return 'Asia';
         if (tracker?.id === 'emergency' || tracker?.id === 'travel') return '';
+        if (tracker?.custom) return tracker.owner === 'jason' ? 'Jason' : tracker.owner === 'asia' ? 'Asia' : '';
     }
     const jason = Number(tx.jason) || 0;
     const asia = Number(tx.asia) || 0;
@@ -24518,6 +24850,7 @@ function renderDebtOverview(type, listContainerId, tableBodyId) {
             return owner === ownershipFilter;
         });
     }
+    accounts = accounts.filter(account => !isDebtAccountHiddenForViewer(account));
     // Search box — per explicit user request, 2026-09-25, so a long account list (both the grid
     // widgets and the table rows below, which share this same filtered `accounts` array) can be
     // narrowed by typing instead of scrolling to find one. Not persisted to state (matches the CC
@@ -39952,7 +40285,11 @@ function renderBillTrackerTab() {
     const personalTotal = allSettings.filter(b => b.ownership === 'jason').reduce((sum, b) => sum + getSettingMonthlyScheduledAmount(b), 0);
     const asiaTotal = allSettings.filter(b => b.ownership === 'asia').reduce((sum, b) => sum + getSettingMonthlyScheduledAmount(b), 0);
     const totalsLine = document.getElementById('billtracker-totals-line');
-    if (totalsLine) totalsLine.textContent = `Scheduled for ${state.currentMonth} ${state.currentYear}: ${fmtTotal(jointTotal + personalTotal + asiaTotal)} (Joint: ${fmtTotal(jointTotal)} | Jason: ${fmtTotal(personalTotal)} | Asia: ${fmtTotal(asiaTotal)})`;
+    if (totalsLine) {
+        const hiddenOwner = getHiddenOwnerForViewer();
+        const parts = [['Joint', jointTotal, 'joint'], ['Jason', personalTotal, 'jason'], ['Asia', asiaTotal, 'asia']].filter(([, , owner]) => owner !== hiddenOwner);
+        totalsLine.textContent = `Scheduled for ${state.currentMonth} ${state.currentYear}: ${fmtTotal(parts.reduce((sum, [, v]) => sum + v, 0))} (${parts.map(([label, v]) => `${label}: ${fmtTotal(v)}`).join(' | ')})`;
+    }
     const ownershipFilter = state.billTrackerOwnershipFilter || 'all';
     document.querySelectorAll('#billtracker-ownership-filter .segment-btn').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.billtrackerOwnership === ownershipFilter);
@@ -39969,7 +40306,8 @@ function renderBillTrackerTab() {
     if (!state.billTrackerSorts) state.billTrackerSorts = {};
     const sortKey = isList ? (state.billTrackerSorts.billTracker?.key || 'name') : (state.billTrackerCardSort || 'name');
     const sortDirection = isList ? (state.billTrackerSorts.billTracker?.direction || 'asc') : 'asc';
-    let filteredSettings = ownershipFilter === 'all' ? allSettings : allSettings.filter(b => (b.ownership || 'joint') === ownershipFilter);
+    let filteredSettings = (ownershipFilter === 'all' ? allSettings : allSettings.filter(b => (b.ownership || 'joint') === ownershipFilter))
+        .filter(b => !isOwnerHiddenForViewer(b.ownership || 'joint'));
     if (state.billTrackerScheduledThisMonthOnly) {
         // Bug fix: hasOwnProperty alone isn't enough — a "Charge"-budget-method bill (annual/quarterly,
         // only funded in its actual charge month) still gets a cache ENTRY for every OTHER month too
@@ -42264,7 +42602,215 @@ function initTapToViewDetailOverlay() {
 }
 
 // --- TRIGGER INITIALIZATION ---
+// ---- Per-device "viewing as" profiles with PINs (2026-12-21) ----
+// Soft privacy: each device is set to Jason or Asia, and that person sees their own accounts plus
+// everything Joint. This only HIDES things in the UI — the whole data file still downloads to every
+// device, so it keeps things out of sight; it is not real security (that needs separate data files
+// behind a sign-in; planned with the move to a personal server).
+// state.viewerPins = { jason: sha256, asia: sha256 } syncs to every device; which person a device is
+// set to is local to that browser (localStorage). No PINs set = privacy off = everything visible.
+const VIEWER_PROFILE_STORAGE_KEY = 'budgetify_viewer_profile';
+const VIEWER_NAMES = { jason: 'Jason', asia: 'Asia' };
+const DASHBOARD_TYPE_OWNER = { personal: 'jason', joint: 'joint', asia: 'asia' };
+function getViewerPins() {
+    return state.viewerPins && typeof state.viewerPins === 'object' ? state.viewerPins : {};
+}
+function isViewerPrivacyEnabled() {
+    const pins = getViewerPins();
+    return !!(pins.jason || pins.asia);
+}
+function getStoredViewerProfile() {
+    try { const v = localStorage.getItem(VIEWER_PROFILE_STORAGE_KEY); return VIEWER_NAMES[v] ? v : ''; } catch (e) { return ''; }
+}
+function getViewerProfile() {
+    return isViewerPrivacyEnabled() ? getStoredViewerProfile() : '';
+}
+function setViewerProfile(person) {
+    try { localStorage.setItem(VIEWER_PROFILE_STORAGE_KEY, person); } catch (e) { /* private mode */ }
+}
+function getHiddenOwnerForViewer() {
+    const viewer = getViewerProfile();
+    return viewer === 'jason' ? 'asia' : viewer === 'asia' ? 'jason' : '';
+}
+function isOwnerHiddenForViewer(owner) {
+    const hidden = getHiddenOwnerForViewer();
+    return !!hidden && owner === hidden;
+}
+function getDebtAccountOwnerKey(account) {
+    return account?.paymentSource === 'joint' ? 'joint' : account?.paymentSource === 'asia' ? 'asia' : 'jason';
+}
+function isDebtAccountHiddenForViewer(account) {
+    return isOwnerHiddenForViewer(getDebtAccountOwnerKey(account));
+}
+function getSavingsPoolOwner(poolId) {
+    if (poolId === 'household') return 'jason';
+    if (poolId === 'asia') return 'asia';
+    return SAVINGS_TRACKER_REGISTRY[poolId]?.owner || 'joint';
+}
+async function hashViewerPin(person, pin) {
+    const data = new TextEncoder().encode(`budgetify-pin:${person}:${pin}`);
+    const buf = await crypto.subtle.digest('SHA-256', data);
+    return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function checkViewerPin(person, pin) {
+    const stored = getViewerPins()[person];
+    if (!stored) return true;
+    return (await hashViewerPin(person, String(pin || ''))) === stored;
+}
+
+// Runs at the start of every render: moves the view off anything the current person can't see and
+// hides the other person's buttons/filters. Cheap and idempotent.
+function enforceViewerProfile() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const viewer = getViewerProfile();
+    const hidden = getHiddenOwnerForViewer();
+    document.body.dataset.viewer = viewer;
+    if (hidden) {
+        if (DASHBOARD_TYPE_OWNER[state.dashboardType] === hidden) state.dashboardType = viewer === 'asia' ? 'asia' : 'personal';
+        if (getSavingsPoolOwner(state.savingsPoolView) === hidden) state.savingsPoolView = viewer === 'asia' ? 'asia' : 'household';
+        if (state.ccSelectedCardId) {
+            const account = (state.loans || []).find(l => l.id === state.ccSelectedCardId);
+            if (account && isDebtAccountHiddenForViewer(account)) state.ccSelectedCardId = '';
+        }
+        if (state.debtOwnershipFilter === hidden) state.debtOwnershipFilter = 'all';
+        if (state.billTrackerOwnershipFilter === hidden) state.billTrackerOwnershipFilter = 'all';
+        // Delivery Earnings is Jason's.
+        if (viewer === 'asia' && document.body.dataset.activeTab === 'delivery') setTimeout(() => switchToTab('dashboard'), 0);
+    }
+    const hideIf = (el, owner) => el.classList.toggle('viewer-hidden', isOwnerHiddenForViewer(owner));
+    document.querySelectorAll('[data-nav-dashboard-type]').forEach(el => hideIf(el, DASHBOARD_TYPE_OWNER[el.dataset.navDashboardType]));
+    document.querySelectorAll('#dashboard-toggle-container [data-type]').forEach(el => hideIf(el, DASHBOARD_TYPE_OWNER[el.dataset.type]));
+    document.querySelectorAll('[data-nav-savings-pool]').forEach(el => hideIf(el, getSavingsPoolOwner(el.dataset.navSavingsPool)));
+    document.querySelectorAll('[data-savings-pool]').forEach(el => hideIf(el, getSavingsPoolOwner(el.dataset.savingsPool)));
+    document.querySelectorAll('[data-debt-ownership]').forEach(el => hideIf(el, el.dataset.debtOwnership));
+    document.querySelectorAll('[data-billtracker-ownership]').forEach(el => hideIf(el, el.dataset.billtrackerOwnership));
+    document.querySelectorAll('#savings-transfer-setting-account option').forEach(opt => {
+        const hide = isOwnerHiddenForViewer(getSavingsPoolOwner(opt.value));
+        opt.hidden = hide;
+        opt.disabled = hide;
+    });
+    document.querySelectorAll('.nav-btn[data-tab="delivery"]').forEach(el => el.classList.toggle('viewer-hidden', viewer === 'asia'));
+    updateViewerProfileControls();
+    if (isViewerPrivacyEnabled() && !viewer && typeof _driveSyncBaselineEstablished !== 'undefined' && _driveSyncBaselineEstablished) {
+        openViewerProfileDialog(true);
+    }
+}
+
+function updateViewerProfileControls() {
+    const viewer = getViewerProfile();
+    const pins = getViewerPins();
+    const switchBtn = document.getElementById('btn-viewer-switch');
+    if (switchBtn) {
+        switchBtn.classList.toggle('hidden', !viewer);
+        switchBtn.textContent = viewer ? `👤 ${VIEWER_NAMES[viewer]} · Switch` : '';
+    }
+    const status = document.getElementById('privacy-status');
+    if (status) {
+        status.textContent = isViewerPrivacyEnabled()
+            ? `This device is set to ${viewer ? VIEWER_NAMES[viewer] : 'nobody yet'}. Jason's PIN: ${pins.jason ? 'set' : 'not set'} · Asia's PIN: ${pins.asia ? 'set' : 'not set'}.`
+            : 'Privacy is off — everyone sees everything. Set a PIN to turn it on.';
+    }
+    document.getElementById('btn-privacy-switch')?.classList.toggle('hidden', !isViewerPrivacyEnabled());
+    document.getElementById('btn-privacy-remove-pin')?.classList.toggle('hidden', !(viewer && pins[viewer]));
+}
+
+let _viewerDialogPick = '';
+function selectViewerDialogPerson(person) {
+    _viewerDialogPick = person;
+    document.querySelectorAll('#viewer-profile-choice [data-viewer]').forEach(btn => btn.classList.toggle('active', btn.dataset.viewer === person));
+    const hasPin = !!getViewerPins()[person];
+    document.getElementById('viewer-pin-group')?.classList.toggle('hidden', !hasPin);
+    const note = document.getElementById('viewer-profile-note');
+    if (note) note.textContent = person && !hasPin ? `${VIEWER_NAMES[person]} hasn't set a PIN yet — no PIN needed.` : '';
+    document.getElementById('viewer-profile-error').textContent = '';
+    if (hasPin) setTimeout(() => document.getElementById('viewer-pin-input')?.focus(), 0);
+}
+function openViewerProfileDialog(required) {
+    const dialog = document.getElementById('viewer-profile-dialog');
+    if (!dialog) return;
+    if (dialog.open) { if (required) { dialog.dataset.required = '1'; document.body.classList.add('viewer-locked'); } return; }
+    dialog.dataset.required = required ? '1' : '';
+    document.body.classList.toggle('viewer-locked', !!required);
+    document.getElementById('viewer-profile-title').textContent = required ? "Who's using this device?" : 'Switch person';
+    document.getElementById('btn-viewer-cancel')?.classList.toggle('hidden', !!required);
+    document.getElementById('viewer-pin-input').value = '';
+    const current = getViewerProfile();
+    selectViewerDialogPerson(required ? '' : (current === 'jason' ? 'asia' : 'jason'));
+    dialog.showModal();
+}
+
+function openViewerPinSetupDialog(mode) {
+    const dialog = document.getElementById('viewer-pin-setup-dialog');
+    if (!dialog) return;
+    const viewer = getViewerProfile();
+    dialog.dataset.mode = mode;
+    const personSelect = document.getElementById('viewer-pin-setup-person');
+    personSelect.value = viewer || 'jason';
+    document.getElementById('viewer-pin-setup-person-group').classList.toggle('hidden', !!viewer);
+    const refresh = () => {
+        const person = viewer || personSelect.value;
+        document.getElementById('viewer-pin-setup-title').textContent = mode === 'remove' ? `Remove ${VIEWER_NAMES[person]}'s PIN` : `Set ${VIEWER_NAMES[person]}'s PIN`;
+        document.getElementById('viewer-pin-setup-current-group').classList.toggle('hidden', !getViewerPins()[person]);
+    };
+    personSelect.onchange = refresh;
+    refresh();
+    document.getElementById('viewer-pin-setup-new-group').classList.toggle('hidden', mode === 'remove');
+    document.getElementById('viewer-pin-setup-confirm-group').classList.toggle('hidden', mode === 'remove');
+    ['viewer-pin-setup-current', 'viewer-pin-setup-new', 'viewer-pin-setup-confirm'].forEach(id => { document.getElementById(id).value = ''; });
+    document.getElementById('viewer-pin-setup-error').textContent = '';
+    dialog.showModal();
+}
+
+function setupViewerProfileControls() {
+    const dialog = document.getElementById('viewer-profile-dialog');
+    dialog?.addEventListener('cancel', e => { if (dialog.dataset.required) e.preventDefault(); });
+    document.querySelectorAll('#viewer-profile-choice [data-viewer]').forEach(btn => btn.addEventListener('click', () => selectViewerDialogPerson(btn.dataset.viewer)));
+    document.getElementById('btn-viewer-cancel')?.addEventListener('click', () => dialog?.close());
+    document.getElementById('viewer-profile-form')?.addEventListener('submit', async e => {
+        e.preventDefault();
+        const errorEl = document.getElementById('viewer-profile-error');
+        if (!_viewerDialogPick) { errorEl.textContent = 'Pick a person first.'; return; }
+        const ok = await checkViewerPin(_viewerDialogPick, document.getElementById('viewer-pin-input').value);
+        if (!ok) { errorEl.textContent = 'Wrong PIN.'; document.getElementById('viewer-pin-input').select(); return; }
+        setViewerProfile(_viewerDialogPick);
+        dialog.dataset.required = '';
+        dialog.close();
+        document.body.classList.remove('viewer-locked');
+        renderApp();
+        logSuccess(`Now viewing as ${VIEWER_NAMES[_viewerDialogPick]}.`);
+    });
+    document.getElementById('btn-viewer-switch')?.addEventListener('click', () => openViewerProfileDialog(false));
+    document.getElementById('btn-privacy-switch')?.addEventListener('click', () => openViewerProfileDialog(false));
+    document.getElementById('btn-privacy-set-pin')?.addEventListener('click', () => openViewerPinSetupDialog('set'));
+    document.getElementById('btn-privacy-remove-pin')?.addEventListener('click', () => openViewerPinSetupDialog('remove'));
+    const setupDialog = document.getElementById('viewer-pin-setup-dialog');
+    document.getElementById('btn-viewer-pin-setup-cancel')?.addEventListener('click', () => setupDialog?.close());
+    document.getElementById('viewer-pin-setup-form')?.addEventListener('submit', async e => {
+        e.preventDefault();
+        const errorEl = document.getElementById('viewer-pin-setup-error');
+        const mode = setupDialog.dataset.mode;
+        const person = getViewerProfile() || document.getElementById('viewer-pin-setup-person').value;
+        if (!(await checkViewerPin(person, document.getElementById('viewer-pin-setup-current').value))) { errorEl.textContent = 'Current PIN is wrong.'; return; }
+        const pins = { ...getViewerPins() };
+        if (mode === 'remove') {
+            delete pins[person];
+        } else {
+            const pin = document.getElementById('viewer-pin-setup-new').value.trim();
+            if (!/^\d{4,8}$/.test(pin)) { errorEl.textContent = 'PIN must be 4 to 8 digits.'; return; }
+            if (pin !== document.getElementById('viewer-pin-setup-confirm').value.trim()) { errorEl.textContent = "The two PINs don't match."; return; }
+            pins[person] = await hashViewerPin(person, pin);
+            if (!getViewerProfile()) setViewerProfile(person);
+        }
+        state.viewerPins = pins;
+        saveDatabase();
+        setupDialog.close();
+        renderApp();
+        logSuccess(mode === 'remove' ? `Removed ${VIEWER_NAMES[person]}'s PIN.` : `${VIEWER_NAMES[person]}'s PIN saved.`);
+    });
+}
+
 window.addEventListener('DOMContentLoaded', init);
+window.addEventListener('DOMContentLoaded', setupViewerProfileControls);
 window.addEventListener('DOMContentLoaded', initTapToViewDetailOverlay);
 
 // Records when ANY <dialog> was last opened, so date-input click handlers (just below, and the
