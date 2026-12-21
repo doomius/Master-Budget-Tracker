@@ -133,6 +133,7 @@
                 </button>
             </nav>
             <div class="sidebar-footer">
+                <button type="button" class="action-btn small-btn outline-btn hidden" id="btn-viewer-switch" style="width:100%; margin-bottom:0.4rem;" title="Switch who's using this device (PIN required)"></button>
                 <button type="button" class="action-btn small-btn outline-btn" id="btn-reset-view-settings" style="width:100%;" title="Resets every view/filter/sort/collapsed-panel preference back to its default — does not touch your bills, transactions, or other data">↺ Reset to Default View</button>
                 <div id="build-version-marker" style="text-align:center; font-size:0.7rem; color:var(--text-secondary); opacity:0.5; margin-top:0.5rem;"></div>
             </div>
@@ -963,6 +964,7 @@
                                  to be on the balance card below — that one was easy to miss entirely.
                                  Per explicit user request, 2026-08-05. -->
                             <button type="button" class="action-btn outline-btn" id="btn-open-savings-account-settings" title="Account Settings" style="display: inline-flex; align-items: center; gap: 4px; padding: 0.35rem 0.7rem; font-weight: 500; font-size: 0.78rem; height: 30px;">⚙️ Account Settings</button>
+                            <button type="button" class="action-btn outline-btn" id="btn-add-savings-account" title="Add another savings account" style="display: inline-flex; align-items: center; gap: 4px; padding: 0.35rem 0.7rem; font-weight: 500; font-size: 0.78rem; height: 30px;">＋ Add Account</button>
                             <button type="button" class="action-btn small-btn outline-btn" id="btn-toggle-savings-metrics">Hide Metrics</button>
                         </div>
                     </div>
@@ -2057,6 +2059,18 @@
                         <h4>Local Sync Engine Output Log</h4>
                         <div class="logs-container" id="logs-container">
                             <div class="log-entry system">[SYSTEM]: Sync engine ready. Enter a Web App URL below and test the connection.</div>
+                        </div>
+                    </div>
+
+                    <!-- Per-device Jason/Asia view with PINs — see enforceViewerProfile() in app.js. -->
+                    <div class="sync-layout glass-card" style="margin-top:1.5rem;" id="privacy-card">
+                        <h3 style="margin:0 0 .5rem;">Privacy: Jason / Asia</h3>
+                        <p class="muted-text" style="margin:0 0 .5rem;">Each device is set to one person. That person sees their own checking, savings, cards, loans and bills plus everything Joint. Switching person needs that person's PIN. This keeps things out of sight on each other's devices; it isn't bank-grade security.</p>
+                        <p id="privacy-status" style="margin:0 0 .75rem; font-weight:500;"></p>
+                        <div style="display:flex; gap:.5rem; flex-wrap:wrap;">
+                            <button type="button" class="action-btn small-btn solid-btn" id="btn-privacy-set-pin">Set / Change My PIN</button>
+                            <button type="button" class="action-btn small-btn outline-btn hidden" id="btn-privacy-switch">Switch Person</button>
+                            <button type="button" class="action-btn small-btn outline-btn danger-btn hidden" id="btn-privacy-remove-pin">Remove My PIN</button>
                         </div>
                     </div>
 
@@ -4203,9 +4217,43 @@
     <!-- Consolidated Savings Tracker settings — Starting Balance, Account Login URL, and a custom
          Account Icon, all behind the single "⚙️" button on the Current Savings Balance card that
          used to open just the balance field alone. Per explicit user request, 2026-08-05. -->
+    <dialog id="viewer-profile-dialog" class="glass-modal">
+        <form id="viewer-profile-form" class="detail-form">
+            <h3 id="viewer-profile-title">Who's using this device?</h3>
+            <p class="muted-text" style="margin-top:0;">You'll see your own accounts plus everything Joint.</p>
+            <div class="segmented-control" id="viewer-profile-choice" style="margin-bottom:1rem;">
+                <button type="button" class="segment-btn" data-viewer="jason">Jason</button>
+                <button type="button" class="segment-btn" data-viewer="asia">Asia</button>
+            </div>
+            <div class="form-group hidden" id="viewer-pin-group"><label for="viewer-pin-input">PIN</label><input type="password" inputmode="numeric" autocomplete="off" maxlength="8" id="viewer-pin-input" class="custom-input"></div>
+            <small id="viewer-profile-note" class="muted-text"></small>
+            <div id="viewer-profile-error" style="color:var(--danger, #f87171); min-height:1.2em; font-size:.85rem;"></div>
+            <div class="modal-buttons"><button type="button" class="action-btn outline-btn" id="btn-viewer-cancel">Cancel</button><button type="submit" class="action-btn solid-btn">Continue</button></div>
+        </form>
+    </dialog>
+    <dialog id="viewer-pin-setup-dialog" class="glass-modal">
+        <form id="viewer-pin-setup-form" class="detail-form">
+            <h3 id="viewer-pin-setup-title">Set PIN</h3>
+            <div class="form-group" id="viewer-pin-setup-person-group"><label for="viewer-pin-setup-person">Whose PIN?</label><select id="viewer-pin-setup-person" class="custom-select"><option value="jason">Jason</option><option value="asia">Asia</option></select><small class="muted-text">This device will be set to this person.</small></div>
+            <div class="form-group" id="viewer-pin-setup-current-group"><label for="viewer-pin-setup-current">Current PIN</label><input type="password" inputmode="numeric" autocomplete="off" maxlength="8" id="viewer-pin-setup-current" class="custom-input"></div>
+            <div class="form-group" id="viewer-pin-setup-new-group"><label for="viewer-pin-setup-new">New PIN (4–8 digits)</label><input type="password" inputmode="numeric" autocomplete="off" maxlength="8" id="viewer-pin-setup-new" class="custom-input"></div>
+            <div class="form-group" id="viewer-pin-setup-confirm-group"><label for="viewer-pin-setup-confirm">Confirm New PIN</label><input type="password" inputmode="numeric" autocomplete="off" maxlength="8" id="viewer-pin-setup-confirm" class="custom-input"></div>
+            <div id="viewer-pin-setup-error" style="color:var(--danger, #f87171); min-height:1.2em; font-size:.85rem;"></div>
+            <div class="modal-buttons"><button type="button" class="action-btn outline-btn" id="btn-viewer-pin-setup-cancel">Cancel</button><button type="submit" class="action-btn solid-btn">Save</button></div>
+        </form>
+    </dialog>
     <dialog id="savings-balance-dialog" class="glass-modal">
         <form id="savings-balance-form" class="detail-form">
             <h3 id="savings-balance-dialog-title">Savings Account Settings</h3>
+
+            <!-- User-added savings accounts only (see registerCustomSavingsAccounts in app.js). -->
+            <div id="savings-custom-fields" class="hidden">
+                <div class="form-row">
+                    <div class="form-group"><label for="savings-custom-name">Account Name</label><input type="text" id="savings-custom-name" class="custom-input" maxlength="40" placeholder="e.g. High-Yield Savings"></div>
+                    <div class="form-group"><label for="savings-custom-owner">Owner</label><select id="savings-custom-owner" class="custom-select"><option value="jason">Jason</option><option value="asia">Asia</option><option value="joint">Joint</option></select></div>
+                </div>
+                <small class="muted-text">Transfers in and out come from the owner's checking (or Joint Checking). A Joint account uses Joint Checking.</small>
+            </div>
 
             <!-- Icon/Login URL are household-pool-only (no separate state fields exist for Asia's
                  pool — out of scope per the Phase 3 plan's data model), so this whole group is
@@ -4227,7 +4275,7 @@
             </div>
 
             <div class="form-group"><label for="savings-current-amount">Starting Savings Balance</label><div class="input-prefix-wrapper"><span class="input-prefix">$</span><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="savings-current-amount" required class="custom-input"></div><small>Current balance is calculated from this amount plus completed savings activity.</small></div>
-            <div class="modal-buttons"><button type="button" class="action-btn outline-btn" id="btn-cancel-savings-balance">Cancel</button><button type="submit" class="action-btn solid-btn">Save Account Settings</button></div>
+            <div class="modal-buttons"><button type="button" class="action-btn danger-btn hidden" id="btn-delete-savings-account" style="margin-right:auto;">Delete Account</button><button type="button" class="action-btn outline-btn" id="btn-cancel-savings-balance">Cancel</button><button type="submit" class="action-btn solid-btn">Save Account Settings</button></div>
         </form>
     </dialog>
     <dialog id="savings-edit-dialog" class="glass-modal">
