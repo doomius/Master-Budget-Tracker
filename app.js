@@ -9839,10 +9839,23 @@ function setupEventListeners() {
 
     document.getElementById('edit-tx-payment-plan')?.addEventListener('change', (e) => {
         document.getElementById('edit-payment-plan-fields')?.classList.toggle('hidden', !e.target.checked);
-        if (e.target.checked && !document.getElementById('edit-plan-current').value) {
-            document.getElementById('edit-plan-current').value = Math.abs(parseFloat(document.getElementById('edit-tx-amount').value) || 0);
-        }
+        if (e.target.checked) recalcEditTxPlan({ recomputePayment: !(parseFloat(document.getElementById('edit-plan-payment').value) > 0) });
     });
+    // Auto-calc: term / APR / balance recompute the monthly payment; the charge's date and amount
+    // feed the first-payment date and balance. Typing a first-payment date or balance yourself
+    // pins it; clearing the field goes back to automatic.
+    ['edit-plan-apr', 'edit-plan-length'].forEach(id => document.getElementById(id)?.addEventListener('input', () => recalcEditTxPlan()));
+    document.getElementById('edit-plan-current')?.addEventListener('input', (e) => {
+        e.target.dataset.manual = e.target.value === '' ? '' : '1';
+        recalcEditTxPlan();
+    });
+    document.getElementById('edit-plan-first-payment')?.addEventListener('change', (e) => {
+        e.target.dataset.manual = e.target.value === '' ? '' : '1';
+        recalcEditTxPlan({ recomputePayment: false });
+    });
+    ['edit-plan-payment', 'edit-plan-fee'].forEach(id => document.getElementById(id)?.addEventListener('input', renderEditTxPlanSummary));
+    document.getElementById('edit-tx-amount')?.addEventListener('input', () => recalcEditTxPlan());
+    document.getElementById('edit-tx-date')?.addEventListener('change', () => recalcEditTxPlan({ recomputePayment: false }));
 
     document.getElementById('btn-add-existing-plan')?.addEventListener('click', () => {
         const original = parseFloat(document.getElementById('existing-plan-original').value);
@@ -9857,6 +9870,8 @@ function setupEventListeners() {
         const plan = normalizePaymentPlan({
             id: existing?.id,
             sourceTransactionId: existing?.sourceTransactionId,
+            apr: existing?.apr,
+            firstPaymentDate: existing?.firstPaymentDate,
             name: document.getElementById('existing-plan-name').value.trim() || 'Existing Plan',
             originalAmount: original,
             currentBalance: current,
@@ -11690,6 +11705,7 @@ function setupEventListeners() {
             ensureEditedCardPaymentFunding(duplicateTx, duplicateCardId);
             adjustCardCurrentBalance(duplicateCardId, signedAmount);
             updateTransactionPaymentPlan(duplicateCardId, duplicateTx, newKind === 'charge' && document.getElementById('edit-tx-payment-plan').checked);
+            if (duplicateTx.paymentPlanId) refreshMaterializedCardStatementCharges(duplicateCardId);
             saveDatabase();
             document.getElementById('edit-tx-dialog')?.close();
             renderAppImmediate();
@@ -18336,6 +18352,7 @@ function openEditTransactionModal(txId, date) {
     document.getElementById('edit-payment-plan-group')?.classList.toggle('hidden', !isCCContext);
     document.getElementById('edit-tx-payment-plan').checked = false;
     document.getElementById('edit-payment-plan-fields')?.classList.add('hidden');
+    resetEditTxPlanFields(state.ccSelectedCardId || '');
     recurringCheckbox.checked = false;
     recurringDayGroup.classList.add('hidden');
     recurringDayInput.value = '';
@@ -33335,6 +33352,26 @@ function postCardStatementChargesForMonth(cardId, year, month) {
     const plans = deriveCardPaymentPlanBalances(cardId, statementDateStr);
     plans.forEach(plan => {
         if (plan.currentBalance <= 0.005 || statementDateStr < plan.startDate) return;
+        // Amortized promo plan (apr > 0): this cycle's plan interest, added to the plan's own
+        // balance by deriveCardPaymentPlanBalances. Stable id shares the planfee- prefix so the
+        // existing skip/cleanup handling for plan fees covers it too.
+        if (Number(plan.apr) > 0.0001 && statementDateStr > plan.balanceAsOfDate) {
+            const interestId = `planfee-${plan.id}-int-${statementDateStr}`;
+            const planInterest = Math.round(plan.currentBalance * plan.apr / 1200 * 100) / 100;
+            if (planInterest > 0.005 && !state.cardChargeSkips[interestId] && !cardList.some(tx => tx.id === interestId)) {
+                cardList.push({
+                    id: interestId,
+                    date: statementDateStr,
+                    description: `${plan.name} Plan Interest`,
+                    merchant: autoChargeMerchant,
+                    amount: -planInterest,
+                    isPlanFee: true,
+                    isPlanInterest: true,
+                    planId: plan.id,
+                    owner: resolvePaymentPlanOwnership(plan, card)
+                });
+            }
+        }
         if (Number(plan.monthlyFee) > 0.005) {
             const stableId = planFeeStableId(plan.id);
             if (state.cardChargeSkips[stableId]) return;
@@ -33734,7 +33771,9 @@ function computeAllEstimatedBalancesForCard(cardId) {
             // matching bug this closes.
             const activePlansFees = plansAtStatement.reduce((sum, plan) => {
                 const feeSkipped = !!(state.cardChargeSkips && state.cardChargeSkips[`planfee-${plan.id}-${dateStr}`]);
-                return feeSkipped ? sum : sum + (Number(plan.monthlyFee) || 0);
+                const interestSkipped = !!(state.cardChargeSkips && state.cardChargeSkips[`planfee-${plan.id}-int-${dateStr}`]);
+                const planInterest = (!interestSkipped && Number(plan.apr) > 0.0001) ? Math.round(plan.currentBalance * plan.apr / 1200 * 100) / 100 : 0;
+                return (feeSkipped ? sum : sum + (Number(plan.monthlyFee) || 0)) + planInterest;
             }, 0);
 
             // Posted fees and interest are already present in the day's ledger transactions.
@@ -35567,10 +35606,76 @@ function calculatePlanPayoffDate(plan) {
     const payment = Number(plan.monthlyPayment) || 0;
     const balance = Number(plan.currentBalance) || 0;
     if (payment <= 0 || balance <= 0) return '';
-    const months = Math.ceil(balance / payment);
+    const months = countPlanPaymentsToPayoff(balance, payment, plan.apr);
+    const todayStr = formatLocalDate(new Date());
+    if (plan.firstPaymentDate && plan.firstPaymentDate > todayStr) {
+        return addMonthsClamped(plan.firstPaymentDate, Math.max(0, months - 1));
+    }
     const date = new Date();
     date.setMonth(date.getMonth() + months);
     return formatLocalDate(date);
+}
+
+// Same calendar day N months later, clamped to the target month's length (Jan 31 + 1 = Feb 28).
+function addMonthsClamped(dateStr, months) {
+    const base = new Date(dateStr + 'T00:00:00');
+    const target = new Date(base.getFullYear(), base.getMonth() + months, 1);
+    const dim = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
+    target.setDate(Math.min(base.getDate(), dim));
+    return formatLocalDate(target);
+}
+
+// Number of monthly payments of `payment` needed to retire `balance` at `apr` (plan interest added
+// once per statement, before that cycle's payment). 600 cap guards a payment that never covers
+// the interest.
+function countPlanPaymentsToPayoff(balance, payment, apr) {
+    let bal = Math.max(0, Number(balance) || 0);
+    const pay = Math.max(0, Number(payment) || 0);
+    const r = Math.max(0, Number(apr) || 0) / 1200;
+    if (bal <= 0.005 || pay <= 0) return 0;
+    if (r <= 0) return Math.ceil(bal / pay - 1e-9);
+    let n = 0;
+    while (bal > 0.005 && n < 600) {
+        bal += Math.round(bal * r * 100) / 100;
+        bal -= Math.min(bal, pay);
+        n++;
+    }
+    return n;
+}
+
+// Fixed monthly payment that pays `balance` off in `months` payments at `apr`, rounded UP to the
+// cent so the last payment is never larger than the others.
+function calculatePlanMonthlyPayment(balance, months, apr) {
+    const bal = Math.max(0, Number(balance) || 0);
+    const n = Math.max(1, parseInt(months, 10) || 1);
+    const r = Math.max(0, Number(apr) || 0) / 1200;
+    if (bal <= 0) return 0;
+    const raw = r > 0 ? bal * r / (1 - Math.pow(1 + r, -n)) : bal / n;
+    let payment = Math.ceil(raw * 100 - 1e-6) / 100;
+    // Per-statement interest rounding can leave a few cents over; nudge up until n payments suffice.
+    while (r > 0 && countPlanPaymentsToPayoff(bal, payment, apr) > n) payment = Math.round((payment + 0.01) * 100) / 100;
+    return payment;
+}
+
+// The first statement that will include a charge made on chargeDateStr (a charge ON the closing day
+// is on that statement — same cutoff ensureAutomaticCardPaymentForMonth uses).
+function getCardFirstStatementCloseOnOrAfter(card, chargeDateStr) {
+    const base = new Date(chargeDateStr + 'T00:00:00');
+    const statementDay = Math.min(31, Math.max(1, Number(card?.statementDay) || 1));
+    for (let offset = 0; offset < 3; offset++) {
+        const month = new Date(base.getFullYear(), base.getMonth() + offset, 1);
+        const dim = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate();
+        const candidate = formatLocalDate(new Date(month.getFullYear(), month.getMonth(), Math.min(statementDay, dim)));
+        if (candidate >= chargeDateStr) return candidate;
+    }
+    return chargeDateStr;
+}
+
+// First installment of a plan on a charge = the due date of the first statement that includes the
+// charge. E.g. charge 12/10, statement closes the 20th, due the 15th -> 1/15.
+function getPlanFirstPaymentDate(card, chargeDateStr) {
+    if (!card || !/^\d{4}-\d{2}-\d{2}$/.test(String(chargeDateStr || ''))) return '';
+    return getCardNextDueDateAfter(card, getCardFirstStatementCloseOnOrAfter(card, chargeDateStr));
 }
 
 function normalizePaymentPlan(plan) {
@@ -35590,7 +35695,16 @@ function normalizePaymentPlan(plan) {
         // hard-defaulting here — this function has no access to the owning card, and an unset plan
         // should inherit the CARD's own ownership (resolved at each usage site via
         // resolvePaymentPlanOwnership()), not a fixed default.
-        ownership: ['joint', 'jason', 'asia'].includes(plan.ownership) ? plan.ownership : ''
+        ownership: ['joint', 'jason', 'asia'].includes(plan.ownership) ? plan.ownership : '',
+        // Promo-financing fields (per-transaction plans, added 2026-12-21). apr 0 = interest-free
+        // promo; apr > 0 = the plan's own interest posts at each statement close and is added to the
+        // PLAN's balance (see postCardStatementChargesForMonth / deriveCardPaymentPlanBalances), so a
+        // fixed amortized monthlyPayment retires it in exactly lengthMonths payments.
+        // firstPaymentDate = the first due date the plan's installment is owed — payments before that
+        // cycle (e.g. the due date for the statement that closed BEFORE the charge) never count
+        // toward the plan. '' = legacy plan, no gate (prior behavior).
+        apr: Math.max(0, Number(plan.apr) || 0),
+        firstPaymentDate: /^\d{4}-\d{2}-\d{2}$/.test(String(plan.firstPaymentDate || '')) ? plan.firstPaymentDate : ''
     };
     normalized.payoffDate = calculatePlanPayoffDate(normalized);
     return normalized;
@@ -35638,6 +35752,7 @@ function allocateCardPaymentAcrossPlans(planStates, paymentAmount, cardBalanceBe
         plan.currentBalance > 0.005
         && paymentDate > plan.balanceAsOfDate
         && paymentDate >= plan.startDate
+        && (!plan._paymentWindowStart || paymentDate > plan._paymentWindowStart)
     );
     const planBalanceBefore = eligible.reduce((sum, plan) => sum + plan.currentBalance, 0);
     const monthKey = (paymentDate && typeof paymentDate === 'string') ? paymentDate.slice(0, 7) : '';
@@ -35697,6 +35812,13 @@ function deriveCardPaymentPlanBalances(cardId, throughDate, dueDateForCycleCheck
     if (!card) return [];
     const plans = (card.paymentPlans || []).map(normalizePaymentPlan);
     if (!plans.length) return plans;
+    // A plan with a firstPaymentDate only takes payments made after the statement that installment
+    // is billed on closed — so the due date for the PREVIOUS statement (e.g. 12/15 for a 12/10
+    // charge whose first installment is 1/15) is never counted as an installment.
+    plans.forEach(plan => {
+        if (plan.firstPaymentDate) plan._paymentWindowStart = getStatementClosingDateForPayment(card, plan.firstPaymentDate);
+    });
+    const plansById = new Map(plans.map(plan => [plan.id, plan]));
 
     const validThroughDate = (throughDate && typeof throughDate === 'string') ? throughDate : formatLocalDate(new Date());
 
@@ -35718,6 +35840,15 @@ function deriveCardPaymentPlanBalances(cardId, throughDate, dueDateForCycleCheck
         const amount = Number(tx.amount) || 0;
         if (amount < 0) {
             runningBalance += Math.abs(amount);
+            // A plan's own interest charge belongs to that plan's balance (amortized plans).
+            if (tx.isPlanInterest && tx.planId) {
+                const ownPlan = plansById.get(tx.planId);
+                if (ownPlan && tx.date > ownPlan.balanceAsOfDate) {
+                    ownPlan.currentBalance += Math.abs(amount);
+                    ownPlan.isPaidOff = false;
+                    ownPlan.paidOffDateStr = '';
+                }
+            }
             return;
         }
         if (amount <= 0) return;
@@ -35805,7 +35936,7 @@ function deriveCardPaymentPlanBalances(cardId, throughDate, dueDateForCycleCheck
         plan.appliedThisCycle = Math.max(appliedInMonth, appliedInCycle);
 
         plan.remainingPayments = plan.currentBalance > 0.005 && plan.monthlyPayment > 0
-            ? Math.ceil(plan.currentBalance / plan.monthlyPayment)
+            ? countPlanPaymentsToPayoff(plan.currentBalance, plan.monthlyPayment, plan.apr)
             : 0;
         plan.payoffDate = calculatePlanPayoffDate(plan);
     });
@@ -35982,8 +36113,11 @@ function calculateInterestSavingPayment(card, throughDate, dueDateForCycleCheck)
     const ledgerBal = calculateCardLedgerBalance(card.id, validThroughDate);
     const nonPlanBalance = Math.max(0, ledgerBal - planBalances - promoBalances);
 
-    // Remaining plan principal minimum due for this statement cycle
+    // Remaining plan principal minimum due for this statement cycle. A plan whose first installment
+    // is due after this cycle's due date owes nothing yet.
+    const dueRef = dueDateForCycleCheck || getCardNextDueDateAfter(card, validThroughDate);
     const planPrincipalDue = plans.reduce((sum, plan) => {
+        if (plan.firstPaymentDate && plan.firstPaymentDate > dueRef) return sum;
         const fullPlanDue = Math.min(plan.currentBalance, plan.monthlyPayment);
         const alreadyPaid = Number(plan.appliedThisCycle) || 0;
         return sum + Math.max(0, fullPlanDue - alreadyPaid);
@@ -35993,6 +36127,21 @@ function calculateInterestSavingPayment(card, throughDate, dueDateForCycleCheck)
     const planFeesDue = plans.reduce((sum, plan) => sum + (Number(plan.monthlyFee) || 0), 0);
 
     return nonPlanBalance + planPrincipalDue + planFeesDue;
+}
+
+// Plan principal sitting on a closed statement that is NOT due this cycle (future installments).
+// "Pay statement balance" leaves this on the card, the way issuers exclude a plan's remaining
+// balance from the statement balance due. Cards with no plans return 0 (behavior unchanged).
+function getDeferredPlanPrincipalAtStatement(card, closingDate, dueDate) {
+    if (!(card?.paymentPlans || []).length) return 0;
+    return deriveCardPaymentPlanBalances(card.id, closingDate, dueDate)
+        .filter(plan => plan.currentBalance > 0.005 && closingDate >= plan.startDate)
+        .reduce((sum, plan) => {
+            const dueNow = (plan.firstPaymentDate && plan.firstPaymentDate > dueDate)
+                ? 0
+                : Math.max(0, Math.min(plan.currentBalance, plan.monthlyPayment) - (Number(plan.appliedThisCycle) || 0));
+            return sum + Math.max(0, plan.currentBalance - dueNow);
+        }, 0);
 }
 
 function renderEditingPaymentPlans() {
@@ -36074,16 +36223,113 @@ function renderEditingCustomSchedule() {
     if (!tempEditingCustomSchedule.length) list.innerHTML = '<span class="muted-text">No scheduled payments yet — add one below.</span>';
 }
 
+// ---- Per-transaction payment plan / promo financing (edit-tx dialog) ----
+// The card the edit-tx dialog is working on (set by populateTransactionPaymentPlanFields; a brand-new
+// charge falls back to the card dashboard currently open).
+function getEditTxPlanCard() {
+    const groupCardId = document.getElementById('edit-payment-plan-group')?.dataset.cardId || '';
+    const fallback = state.ccSelectedCardId || (!['personal', 'joint', 'asia'].includes(state.dashboardType) ? state.dashboardType : '');
+    return state.loans.find(card => card.id === (groupCardId || fallback)) || null;
+}
+
+function getEditTxPlanInputs() {
+    const num = id => parseFloat(document.getElementById(id)?.value);
+    return {
+        apr: Math.max(0, num('edit-plan-apr') || 0),
+        months: parseInt(document.getElementById('edit-plan-length')?.value, 10) || 0,
+        fee: Math.max(0, num('edit-plan-fee') || 0),
+        balance: num('edit-plan-current'),
+        payment: num('edit-plan-payment'),
+        firstPaymentDate: document.getElementById('edit-plan-first-payment')?.value || ''
+    };
+}
+
+// Fills the auto fields: first payment date (from the charge date + card cycle, unless the user typed
+// their own) and monthly payment (from balance/term/APR — recomputed whenever those change).
+function recalcEditTxPlan(options = {}) {
+    const fields = document.getElementById('edit-payment-plan-fields');
+    if (!fields || fields.classList.contains('hidden')) return;
+    const card = getEditTxPlanCard();
+    const firstInput = document.getElementById('edit-plan-first-payment');
+    const balanceInput = document.getElementById('edit-plan-current');
+    const paymentInput = document.getElementById('edit-plan-payment');
+    const chargeDate = document.getElementById('edit-tx-date')?.value || '';
+    if (balanceInput.dataset.manual !== '1') {
+        balanceInput.value = Math.abs(parseFloat(document.getElementById('edit-tx-amount')?.value) || 0) || '';
+    }
+    if (firstInput.dataset.manual !== '1' && card && chargeDate) firstInput.value = getPlanFirstPaymentDate(card, chargeDate);
+    const inputs = getEditTxPlanInputs();
+    if (options.recomputePayment !== false && inputs.months > 0 && inputs.balance > 0) {
+        paymentInput.value = calculatePlanMonthlyPayment(inputs.balance, inputs.months, inputs.apr).toFixed(2);
+    }
+    renderEditTxPlanSummary();
+}
+
+function renderEditTxPlanSummary() {
+    const box = document.getElementById('edit-plan-summary');
+    if (!box) return;
+    const { apr, fee, balance, payment, firstPaymentDate } = getEditTxPlanInputs();
+    const money = v => '$' + (Number(v) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    if (!(balance > 0) || !(payment > 0)) {
+        box.textContent = 'Enter the payoff period (months) and the monthly payment is calculated for you.';
+        return;
+    }
+    const count = countPlanPaymentsToPayoff(balance, payment, apr);
+    if (count >= 600) { box.textContent = 'This monthly payment never pays the plan off at that interest rate.'; return; }
+    let bal = balance, totalInterest = 0, last = payment;
+    for (let i = 0; i < count; i++) {
+        const interest = apr > 0 ? Math.round(bal * apr / 1200 * 100) / 100 : 0;
+        totalInterest += interest; bal += interest; last = Math.min(bal, payment); bal -= last;
+    }
+    const lastDate = firstPaymentDate ? addMonthsClamped(firstPaymentDate, count - 1) : '';
+    const paymentsText = count > 1 && Math.abs(last - payment) > 0.005
+        ? `${count - 1} payments of ${money(payment)} + a final ${money(last)}`
+        : `${count} payment${count === 1 ? '' : 's'} of ${money(payment)}`;
+    box.textContent = `${paymentsText}${firstPaymentDate ? ` — first due ${formatDateDisplay(firstPaymentDate)}, paid off ${formatDateDisplay(lastDate)}` : ''}`
+        + ` • Interest ${apr > 0 ? money(totalInterest) : '$0.00 (0% promo)'}${fee > 0 ? ` • plus ${money(fee)}/mo plan fee` : ''}.`
+        + ' Added to this card’s automatic payment each month.';
+}
+
 function populateTransactionPaymentPlanFields(tx, cardId) {
     const plan = (state.loans.find(card => card.id === cardId)?.paymentPlans || []).find(item => item.sourceTransactionId === tx.id);
+    const group = document.getElementById('edit-payment-plan-group');
+    if (group) group.dataset.cardId = cardId || '';
     const checkbox = document.getElementById('edit-tx-payment-plan');
     checkbox.checked = !!plan;
     document.getElementById('edit-payment-plan-fields')?.classList.toggle('hidden', !plan);
-    document.getElementById('edit-plan-activated').value = plan?.startDate || tx.date || formatLocalDate(new Date());
+    const firstInput = document.getElementById('edit-plan-first-payment');
+    const balanceInput = document.getElementById('edit-plan-current');
+    document.getElementById('edit-plan-apr').value = plan?.apr || 0;
     document.getElementById('edit-plan-length').value = plan?.lengthMonths || '';
-    document.getElementById('edit-plan-current').value = plan?.currentBalance ?? Math.abs(tx.amount);
-    document.getElementById('edit-plan-payment').value = plan?.monthlyPayment || '';
     document.getElementById('edit-plan-fee').value = plan?.monthlyFee || 0;
+    // An already-saved first payment date / balance is the user's (or a prior auto value) — keep it
+    // unless they change the charge itself.
+    firstInput.value = plan?.firstPaymentDate || '';
+    // Pinned only when it differs from what the card cycle gives for this charge date — an
+    // auto-filled date keeps following the charge date if the charge is later moved.
+    const planCard = state.loans.find(card => card.id === cardId);
+    firstInput.dataset.manual = plan?.firstPaymentDate && plan.firstPaymentDate !== getPlanFirstPaymentDate(planCard, tx.date) ? '1' : '';
+    const amount = Math.abs(Number(tx.amount) || 0);
+    balanceInput.value = plan ? plan.currentBalance : amount;
+    balanceInput.dataset.manual = plan && Math.abs((Number(plan.currentBalance) || 0) - amount) > 0.005 ? '1' : '';
+    document.getElementById('edit-plan-payment').value = plan?.monthlyPayment ? Number(plan.monthlyPayment).toFixed(2) : '';
+    if (plan) {
+        recalcEditTxPlan({ recomputePayment: !(Number(plan.monthlyPayment) > 0) });
+    } else {
+        renderEditTxPlanSummary();
+    }
+}
+
+function resetEditTxPlanFields(cardId) {
+    const group = document.getElementById('edit-payment-plan-group');
+    if (group) group.dataset.cardId = cardId || '';
+    ['edit-plan-length', 'edit-plan-payment', 'edit-plan-current', 'edit-plan-first-payment'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) { el.value = ''; el.dataset.manual = ''; }
+    });
+    document.getElementById('edit-plan-apr').value = 0;
+    document.getElementById('edit-plan-fee').value = 0;
+    renderEditTxPlanSummary();
 }
 
 function updateTransactionPaymentPlan(cardId, tx, enabled) {
@@ -36097,21 +36343,35 @@ function updateTransactionPaymentPlan(cardId, tx, enabled) {
         return;
     }
 
+    const existing = existingIndex > -1 ? card.paymentPlans[existingIndex] : null;
+    const amount = Math.abs(Number(tx.amount) || 0);
+    const inputs = getEditTxPlanInputs();
+    const balance = inputs.balance > 0 ? inputs.balance : amount;
+    const months = inputs.months > 0 ? inputs.months : (existing?.lengthMonths || 1);
+    const payment = inputs.payment > 0 ? inputs.payment : calculatePlanMonthlyPayment(balance, months, inputs.apr);
+    const firstPaymentDate = inputs.firstPaymentDate || getPlanFirstPaymentDate(card, tx.date);
+    // The balance "as of" date anchors which ledger payments count toward the plan. A plan whose
+    // balance is the full charge is that balance as of the charge itself; an edited (in-progress)
+    // balance is as of today; an unchanged balance keeps its prior anchor.
+    let balanceAsOfDate;
+    if (existing && Math.abs((Number(existing.currentBalance) || 0) - balance) < 0.005) balanceAsOfDate = existing.balanceAsOfDate;
+    else if (Math.abs(balance - amount) < 0.005 && tx.date) balanceAsOfDate = tx.date;
+    else balanceAsOfDate = formatLocalDate(new Date());
+
     const plan = normalizePaymentPlan({
-        id: existingIndex > -1 ? card.paymentPlans[existingIndex].id : `plan-${tx.id}`,
+        id: existing ? existing.id : `plan-${tx.id}`,
         name: tx.merchant || tx.description || 'Transaction Plan',
         sourceTransactionId: tx.id,
-        originalAmount: existingIndex > -1 ? card.paymentPlans[existingIndex].originalAmount : Math.abs(tx.amount),
-        currentBalance: parseFloat(document.getElementById('edit-plan-current').value) || Math.abs(tx.amount),
-        lengthMonths: parseInt(document.getElementById('edit-plan-length').value) || 1,
-        monthlyPayment: parseFloat(document.getElementById('edit-plan-payment').value) || 0,
-        monthlyFee: parseFloat(document.getElementById('edit-plan-fee').value) || 0,
-        remainingPayments: existingIndex > -1 ? card.paymentPlans[existingIndex].remainingPayments : undefined,
-        balanceAsOfDate: existingIndex > -1
-            && Math.abs((Number(card.paymentPlans[existingIndex].currentBalance) || 0) - (parseFloat(document.getElementById('edit-plan-current').value) || Math.abs(tx.amount))) < 0.005
-                ? card.paymentPlans[existingIndex].balanceAsOfDate
-                : formatLocalDate(new Date()),
-        startDate: document.getElementById('edit-plan-activated').value || tx.date
+        originalAmount: existing ? existing.originalAmount : amount,
+        currentBalance: balance,
+        lengthMonths: months,
+        monthlyPayment: payment,
+        monthlyFee: inputs.fee,
+        apr: inputs.apr,
+        firstPaymentDate,
+        ownership: existing?.ownership,
+        balanceAsOfDate,
+        startDate: tx.date || existing?.startDate
     });
     if (existingIndex > -1) card.paymentPlans[existingIndex] = plan;
     else card.paymentPlans.push(plan);
@@ -37552,7 +37812,7 @@ function ensureAutomaticCardPaymentForMonth(cardId, year, month) {
         if (strategy === 'balance') {
             // Cap at the live due-date balance so credits after the statement cannot create an
             // overpayment.
-            amount = Math.min(balanceAtDueDate, closedStatementBalance);
+            amount = Math.min(balanceAtDueDate, Math.max(0, closedStatementBalance - getDeferredPlanPrincipalAtStatement(card, statementTransactionCutoffDate, dueDate)));
         } else if (strategy === 'minimum') amount = Math.min(balanceAtDueDate, Number(card.monthlyMin) || 0);
         else if (strategy === 'interestSaving') {
             amount = calculateInterestSavingPayment(card, statementTransactionCutoffDate, dueDate);
