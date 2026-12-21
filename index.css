@@ -7055,3 +7055,12 @@ td:has(> .bulk-row-check),
 th:has(> .bulk-select-all) {
     white-space: nowrap;
 }
+
+
+/* Per-device Jason/Asia view (enforceViewerProfile in app.js). */
+.viewer-hidden { display: none !important; }
+body.viewer-locked .app-sidebar,
+body.viewer-locked main { visibility: hidden !important; }
+body.viewer-locked #viewer-profile-dialog::backdrop { background: rgba(6, 8, 20, 0.97); }
+#viewer-profile-choice { display: flex; width: 100%; }
+#viewer-profile-choice .segment-btn { flex: 1; padding: 0.7rem 1rem; font-size: 1rem; }
