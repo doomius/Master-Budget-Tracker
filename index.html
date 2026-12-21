@@ -3146,18 +3146,20 @@
             <div id="edit-payment-plan-group" class="hidden" style="margin-top:1rem; border-top:1px solid var(--glass-border); padding-top:1rem;">
                 <div style="display:flex; align-items:center; gap:.5rem; margin-bottom:.75rem;">
                     <input type="checkbox" id="edit-tx-payment-plan">
-                    <label for="edit-tx-payment-plan" style="margin:0;">This charge is on a payment plan</label>
+                    <label for="edit-tx-payment-plan" style="margin:0;">This charge is on a payment plan / promo financing (e.g. 12 months, 0% interest)</label>
                 </div>
                 <div id="edit-payment-plan-fields" class="hidden">
                     <div class="form-row">
-                        <div class="form-group"><label>Activation Date</label><input type="date" id="edit-plan-activated" class="custom-input"></div>
-                        <div class="form-group"><label>Expected Length at Minimum (months)</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" min="1" id="edit-plan-length" class="custom-input"></div>
-                        <div class="form-group"><label>Current Plan Balance</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="edit-plan-current" class="custom-input"></div>
+                        <div class="form-group"><label for="edit-plan-apr">Plan Interest Rate (APR %)</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" min="0" id="edit-plan-apr" class="custom-input" value="0" placeholder="0"></div>
+                        <div class="form-group"><label for="edit-plan-length">Payoff Period (months)</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" min="1" id="edit-plan-length" class="custom-input" placeholder="e.g. 12"></div>
+                        <div class="form-group"><label for="edit-plan-fee">Monthly Plan Fee</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="edit-plan-fee" class="custom-input" value="0"></div>
                     </div>
                     <div class="form-row">
-                        <div class="form-group"><label>Monthly Principal Payment</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="edit-plan-payment" class="custom-input"></div>
-                        <div class="form-group"><label>Monthly Fee</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="edit-plan-fee" class="custom-input" value="0"></div>
+                        <div class="form-group"><label for="edit-plan-first-payment">First Payment Due <span class="muted-text" style="font-weight:400;">(auto)</span></label><input type="date" id="edit-plan-first-payment" class="custom-input"></div>
+                        <div class="form-group"><label for="edit-plan-payment">Monthly Payment <span class="muted-text" style="font-weight:400;">(auto)</span></label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="edit-plan-payment" class="custom-input"></div>
+                        <div class="form-group"><label for="edit-plan-current">Plan Balance</label><input type="number" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" step="0.01" id="edit-plan-current" class="custom-input"></div>
                     </div>
+                    <div id="edit-plan-summary" class="muted-text" style="font-size:.82rem; margin-top:.25rem;"></div>
                 </div>
             </div>
 
